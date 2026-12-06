@@ -108,7 +108,7 @@ void estimatorTests() {
         s.centre = 0;
         CHECK(measure(frame, s) == uniform);
         s.centre = 1;
-        const double edgeWeight = 7.0 / 9.0;
+        constexpr double edgeWeight = 0.1690133154060661; // exp(-4 * (2/3)^2)
         near(measure(frame, s), arithmetic ? (17 * edgeWeight + 4) / (2 * edgeWeight + 1) : 4, 1e-12);
         s.strategy = Strategy::Trimmed;
         s.shadows = s.highlights = 0;
@@ -118,11 +118,6 @@ void estimatorTests() {
         s.shadows = 0;
         s.highlights = 1.0 / 6; // discard half of the brightest zone
         near(measure(frame, s), arithmetic ? 5.2 : std::exp2(1.6), 1e-12);
-        s.shadows = 0.3;
-        s.highlights = 0.7;
-        CHECK(measure(frame, s) == uniform);
-        s.shadows = s.highlights = 0.75;
-        CHECK(measure(frame, s) == uniform);
     }
     Frame unequal(5, 1);
     unequal.pixels = {grey(1), grey(1), grey(1), grey(1), grey(16)};
@@ -192,6 +187,94 @@ void estimatorTests() {
     near(exposureEV(1e-40, exposure), 0.75, 1e-12);
 }
 
+void centreWeightTest() {
+    Frame frame(12, 4);
+    for (int y = 0; y < frame.h; ++y) {
+        for (int x = 0; x < frame.w; ++x) {
+            frame.at(x, y) = grey(x < 4 ? 1 : x < 8 ? 4 : 8);
+        }
+    }
+    Settings s;
+    s.colour = ColourSpace::Rec709;
+    s.strategy = Strategy::Centre;
+    // At the 50% default, each edge zone is 4 pixels from centre, or 4/3 sigma.
+    constexpr double edgeWeight = 0.41111229050718745;
+    near(measure(frame, s), (4 + 9 * edgeWeight) / (1 + 2 * edgeWeight), 1e-12);
+    s.average = Average::Geometric;
+    near(measure(frame, s), std::pow(2, (2 + 3 * edgeWeight) / (1 + 2 * edgeWeight)), 1e-12);
+}
+
+void trimLimits() {
+    Frame frame(12, 4);
+    for (int y = 0; y < frame.h; ++y) {
+        for (int x = 0; x < frame.w; ++x) {
+            frame.at(x, y) = grey(x < 4 ? 1 : x < 8 ? 4 : 8);
+        }
+    }
+    Settings s;
+    s.colour = ColourSpace::Rec709;
+    s.strategy = Strategy::Trimmed;
+    for (const auto average : {Average::Arithmetic, Average::Geometric}) {
+        s.average = average;
+        s.shadows = s.highlights = 1.0;
+        near(measure(frame, s), 4, 1e-12); // Clamp to [.45, .55], wholly within the middle zone.
+        s.shadows = 0.45;
+        s.highlights = -1;
+        const auto lowTrimmed = average == Average::Arithmetic ? (13 * 4 + 20 * 8) / 33.0
+                                                               : std::exp2((13 * 2 + 20 * 3) / 33.0);
+        near(measure(frame, s), lowTrimmed, 1e-12);
+        s.shadows = s.highlights = 0.05;
+        const double expected = measure(frame, s);
+        s.shadows = s.highlights = std::numeric_limits<double>::quiet_NaN();
+        CHECK(measure(frame, s) == expected);
+    }
+}
+
+void linearFloatBoundaries() {
+    const float max = std::numeric_limits<float>::max();
+    const float tiny = std::numeric_limits<float>::denorm_min();
+    const float half = max / 2;
+    const float justOverHalf = std::nextafter(half, max);
+    Frame frame(5, 1), output(5, 1);
+    frame.pixels = {{half, -half, -0.0f, -0.0f},
+                    {justOverHalf, 1, -1, 0.25f},
+                    {1, -justOverHalf, 2, 0.5f},
+                    {tiny, -tiny, 3 * tiny, 1},
+                    {1, -2, std::numeric_limits<float>::infinity(), 1}};
+    const std::uint32_t payload = 0x7fc12345;
+    std::memcpy(&frame.pixels[0][3], &payload, sizeof(float));
+    const auto applyEV = [&](double ev) {
+        CHECK(apply(frame.source(), output.dest(), output.bounds(), Alpha::Opaque, ColourSpace::Rec709, ev));
+        for (int x = 0; x < frame.w; ++x) {
+            CHECK(std::memcmp(&frame.at(x, 0)[3], &output.at(x, 0)[3], sizeof(float)) == 0);
+        }
+    };
+    const auto copied = [&](int x) {
+        CHECK(std::memcmp(&frame.at(x, 0), &output.at(x, 0), sizeof(Pixel)) == 0);
+    };
+
+    applyEV(1);
+    CHECK(output.at(0, 0)[0] == max && output.at(0, 0)[1] == -max);
+    CHECK(std::signbit(output.at(0, 0)[2]));
+    copied(1);
+    copied(2);
+    copied(4);
+
+    applyEV(-1);
+    CHECK(output.at(3, 0)[0] == 0 && !std::signbit(output.at(3, 0)[0]));
+    CHECK(output.at(3, 0)[1] == 0 && std::signbit(output.at(3, 0)[1]));
+    CHECK(output.at(3, 0)[2] == 2 * tiny);
+
+    // The double gain is above 2, but its float32 representation is exactly 2.
+    // Rounding the gain first would hide overflow and scale the other channels.
+    frame.at(0, 0)[2] = 0.75f;
+    applyEV(std::log2(2.0 + std::ldexp(1.0, -25)));
+    copied(0);
+
+    applyEV(0);
+    for (int x = 0; x < frame.w; ++x) copied(x);
+}
+
 void alphaAndRangeTests() {
     Settings s;
     s.colour = ColourSpace::Rec709;
@@ -256,9 +339,10 @@ double fullResolution(const Frame& f, const Settings& s) {
             }
             const double mean = sum / area;
             if (mean <= 0) continue;
-            if (s.strategy == Strategy::Centre) {
+            if (s.strategy == Strategy::Centre && s.centre > 0) {
                 const double u = (x1 + x2) / double(f.w) - 1, v = (y1 + y2) / double(f.h) - 1;
-                area *= 1 - s.centre * (u * u + v * v) / 2;
+                const double sigma = 1 / std::sqrt(8 * s.centre);
+                area *= std::exp(-(u * u + v * v) / (2 * sigma * sigma));
             }
             zones.emplace_back(mean, area);
             total += area;
@@ -324,7 +408,16 @@ Frame fixture(int scene, ColourSpace colour) {
             case 8: p = grey(float(glow > 0.18 ? gradient : 0)); break;
             case 9: p = grey(float(glow > 0.18 ? gradient : 1.0e-6)); break;
             case 10: p = grey(float(y >= 59 && y < 453 ? gradient : 0)); break;
-            case 11: p = grey(float(0.01 + gradient * gradient + 0.7 * glow)); break;
+            case 11: { // Centred dark subject in front of a bright background.
+                const double radius = std::hypot((u - 0.5) / 0.25, (v - 0.5) / 0.37);
+                p = grey(float(radius < 1 ? 0.006 + gradient * 0.15 : 0.18 + gradient));
+                break;
+            }
+            case 12: { // Side-lit peripheral subject against a subdued scene.
+                const double radius = std::hypot((u - 0.86) / 0.105, (v - 0.48) / 0.32);
+                p = grey(float(radius < 1 ? 0.38 + gradient : 0.025 + gradient * 0.04));
+                break;
+            }
             }
             for (int c = 0; c < 3; ++c) p[c] = float(encode(colour, p[c]));
             image.at(x, y) = p;
@@ -334,14 +427,15 @@ Frame fixture(int scene, ColourSpace colour) {
 }
 
 void samplingAndPreviewTests() {
-    constexpr const char* names[] = {"flat", "high-key", "low-key", "concert", "nightclub", "small highlight",
-        "saturated", "fine stripes", "black surround", "near-black surround", "letterbox", "backlight"};
+    constexpr std::array names{"flat", "high-key", "low-key", "concert", "nightclub", "small highlight",
+        "saturated", "fine stripes", "black surround", "near-black surround", "letterbox", "backlight",
+        "peripheral subject"};
     constexpr const char* methods[] = {"arithmetic", "geometric"};
     constexpr const char* strategies[] = {"uniform", "centre", "trimmed"};
     std::vector<double> sampling, areaPreview, hostPreview;
     std::cout << std::fixed << std::setprecision(3);
     for (auto colour : {ColourSpace::Rec709, ColourSpace::DavinciIntermediate}) {
-        for (int i = 0; i < 12; ++i) {
+        for (std::size_t i = 0; i < names.size(); ++i) {
             const auto source = fixture(i, colour);
             const auto area = preview(source, colour, true);
             const auto bilinear = preview(source, colour, false);
@@ -349,12 +443,20 @@ void samplingAndPreviewTests() {
             s.colour = colour;
             s.maxAuto = 12;
             for (auto avg : {Average::Arithmetic, Average::Geometric}) {
+                double uniformEV = 0;
                 for (auto strategy : {Strategy::Uniform, Strategy::Centre, Strategy::Trimmed}) {
                     s.average = avg;
                     s.strategy = strategy;
                     const double measured = measure(source, s);
                     CHECK(measured == measure(source, s));
                     const double fullEV = exposureEV(measured, s);
+                    if (strategy == Strategy::Uniform) uniformEV = fullEV;
+                    if (i >= 11 && strategy == Strategy::Centre) {
+                        std::cout << names[i] << " / " << (colour == ColourSpace::Rec709 ? "linear" : "DI")
+                                  << " / " << methods[int(avg)] << " centre vs uniform: "
+                                  << (fullEV - uniformEV) << " EV\n";
+                        CHECK(fullEV > uniformEV + 0.05);
+                    }
                     const double same = std::abs(fullEV - exposureEV(fullResolution(source, s), s));
                     const double a = std::abs(fullEV - exposureEV(measure(area, s), s));
                     const double b = std::abs(fullEV - exposureEV(measure(bilinear, s), s));
@@ -385,6 +487,9 @@ void samplingAndPreviewTests() {
 int main() {
     colourTests();
     estimatorTests();
+    centreWeightTest();
+    trimLimits();
     alphaAndRangeTests();
+    linearFloatBoundaries();
     samplingAndPreviewTests();
 }

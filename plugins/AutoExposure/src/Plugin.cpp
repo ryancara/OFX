@@ -38,7 +38,8 @@ constexpr const char* averages[] = {"Arithmetic", "Geometric"};
 constexpr const char* strategies[] = {"Uniform", "Centre Weighted", "Percentile Trimmed"};
 
 struct Slider { double initial, minimum, maximum; };
-constexpr Slider sliders[] = {{50, 0, 100}, {5, 0, 100}, {5, 0, 100},
+constexpr Slider exclusion{100 * ae::defaultExclusion, 0, 100 * ae::maxExclusion};
+constexpr Slider sliders[] = {{50, 0, 100}, exclusion, exclusion,
     {0, -12, 12}, {100, 0, 100}, {4, 0, 12}};
 
 struct Instance {
@@ -86,26 +87,6 @@ ae::Rect rectangle(Props props, const char* name) {
 bool covers(ae::Rect outer, ae::Rect inner) {
     return inner.empty() || (outer.x1 <= inner.x1 && outer.y1 <= inner.y1 &&
                             outer.x2 >= inner.x2 && outer.y2 >= inner.y2);
-}
-
-ae::Rect rasterRegion(OfxRectD rod, const double (&scale)[2], double par) {
-    if (!(par > 0 && std::isfinite(par) && scale[0] > 0 && scale[1] > 0 &&
-          std::isfinite(scale[0]) && std::isfinite(scale[1]))) {
-        throw kOfxStatErrValue;
-    }
-    if (rod.x1 >= rod.x2 || rod.y1 >= rod.y2) {
-        return {};
-    }
-    const double v[] = {std::floor(rod.x1 * scale[0] / par), std::floor(rod.y1 * scale[1]),
-                        std::ceil(rod.x2 * scale[0] / par), std::ceil(rod.y2 * scale[1])};
-    for (double coordinate : v) {
-        if (!(coordinate >= std::numeric_limits<int>::min() &&
-              coordinate <= std::numeric_limits<int>::max())) {
-            throw kOfxStatErrValue;
-        }
-    }
-    return {static_cast<int>(v[0]), static_cast<int>(v[1]),
-            static_cast<int>(v[2]), static_cast<int>(v[3])};
 }
 
 ae::Destination raster(Props props) {
@@ -235,12 +216,6 @@ OfxStatus createInstance(OfxImageEffectHandle handle) {
     return kOfxStatOK;
 }
 
-OfxRectD sourceRod(const Instance& instance, OfxTime time) {
-    OfxRectD rod{};
-    require(effect->clipGetRegionOfDefinition(instance.source, time, &rod));
-    return rod;
-}
-
 bool cancelled(void* handle) { return effect->abort(static_cast<OfxImageEffectHandle>(handle)) != 0; }
 
 ae::Alpha alphaMode(Props source) {
@@ -298,8 +273,6 @@ OfxStatus render(OfxImageEffectHandle handle, const Instance& instance, Props ar
         return kOfxStatOK;
     }
 
-    double scale[2];
-    require(prop->propGetDoubleN(args, kOfxImageEffectPropRenderScale, 2, scale));
     const auto field = string(args, kOfxImageEffectPropFieldToRender);
     const int parity = is(field, kOfxImageFieldLower) ? 0 : is(field, kOfxImageFieldUpper) ? 1 : -1;
     const ae::Settings settings = snapshot(instance, time);
@@ -326,16 +299,15 @@ OfxStatus render(OfxImageEffectHandle handle, const Instance& instance, Props ar
     ae::Alpha alpha = ae::Alpha::Opaque;
     if (sourceStatus != kOfxStatFailed) {
         require(sourceStatus);
-        require(rodStatus);
         const auto pixels = raster(input.handle);
-        const double par = number(input.handle, kOfxImagePropPixelAspectRatio);
-        const auto required = rasterRegion(rod, scale, par);
         const auto imageRod = rectangle(input.handle, kOfxImagePropRegionOfDefinition);
-        if (!covers(pixels.bounds, required) || !covers(pixels.bounds, imageRod)) {
+        if (!covers(pixels.bounds, imageRod)) {
             return abort.requested() ? kOfxStatOK : kOfxStatFailed;
         }
-        alpha = alphaMode(input.handle);
-        source = {pixels.data, pixels.bounds, pixels.stride};
+        if (!imageRod.empty()) {
+            alpha = alphaMode(input.handle);
+            source = {pixels.at(imageRod.x1, imageRod.y1), imageRod, pixels.stride};
+        }
     }
 
     double luminance = 0;
@@ -378,7 +350,15 @@ OfxStatus entry(const char* action, const void* rawHandle, Props in, Props out) 
             return kOfxStatOK;
         }
         if (is(action, kOfxImageEffectActionGetRegionsOfInterest)) {
-            const auto rod = sourceRod(*instance, number(in, kOfxPropTime));
+            Props sourceProps = nullptr;
+            require(effect->clipGetPropertySet(instance->source, &sourceProps));
+            int connected = 0;
+            require(prop->propGetInt(sourceProps, kOfxImageClipPropConnected, 0, &connected));
+            if (!connected) return kOfxStatReplyDefault;
+            OfxRectD rod{};
+            const auto status = effect->clipGetRegionOfDefinition(instance->source, number(in, kOfxPropTime), &rod);
+            if (status == kOfxStatFailed) return kOfxStatReplyDefault;
+            require(status);
             const double roi[] = {rod.x1, rod.y1, rod.x2, rod.y2};
             require(prop->propSetDoubleN(out, "OfxImageClipPropRoI_Source", 4, roi));
             return kOfxStatOK;

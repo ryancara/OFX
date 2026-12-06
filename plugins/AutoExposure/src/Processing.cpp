@@ -64,6 +64,10 @@ double centreCoordinate(int start, int limit, int count, int size) {
     return (static_cast<double>(edge(start, count, size)) + edge(limit, count, size)) / size - 1.0;
 }
 
+double exclusion(double value) {
+    return std::isfinite(value) ? std::clamp(value, 0.0, maxExclusion) : defaultExclusion;
+}
+
 double averageZones(std::vector<Zone>& zones, const Settings& settings) {
     double mass = 0;
     for (const auto& zone : zones) {
@@ -73,24 +77,20 @@ double averageZones(std::vector<Zone>& zones, const Settings& settings) {
         return 0;
     }
 
-    double first = 0, last = mass;
-    if (settings.strategy == Strategy::Trimmed && (settings.shadows > 0 || settings.highlights > 0)) {
-        first = mass * settings.shadows;
-        last = mass * (1.0 - settings.highlights);
-        if (settings.shadows + settings.highlights < 1.0 && last > first) {
-            std::sort(zones.begin(), zones.end(), [](const Zone& a, const Zone& b) {
-                return a.luminance < b.luminance;
-            });
-        } else {
-            first = 0;
-            last = mass;
-        }
+    const double shadows = settings.strategy == Strategy::Trimmed ? exclusion(settings.shadows) : 0;
+    const double highlights = settings.strategy == Strategy::Trimmed ? exclusion(settings.highlights) : 0;
+    const bool trim = shadows > 0 || highlights > 0;
+    const double first = mass * shadows, last = mass * (1.0 - highlights);
+    if (trim) {
+        std::sort(zones.begin(), zones.end(), [](const Zone& a, const Zone& b) {
+            return a.luminance < b.luminance;
+        });
     }
 
     double sum = 0, retained = 0, position = 0;
     for (const auto& zone : zones) {
         double weight = zone.mass;
-        if (first > 0 || last < mass) {
+        if (trim) {
             const double end = position + zone.mass;
             weight = std::max(0.0, std::min(end, last) - std::max(position, first));
             position = end;
@@ -98,9 +98,6 @@ double averageZones(std::vector<Zone>& zones, const Settings& settings) {
         sum += weight * (settings.average == Average::Geometric ? std::log2(zone.luminance)
                                                                : zone.luminance);
         retained += weight;
-    }
-    if (retained == 0) {
-        return 0;
     }
     const double mean = sum / retained;
     return settings.average == Average::Geometric ? std::exp2(mean) : mean;
@@ -188,6 +185,7 @@ bool meter(Source source, Alpha alpha, const Settings& settings, Abort abort, do
     const auto coeff = luminanceCoefficients(settings.colour);
     std::vector<Zone> zones;
     zones.reserve(((nx + 3) / 4) * ((ny + 3) / 4));
+    const double centre = settings.strategy == Strategy::Centre ? settings.centre : 0;
     for (int zy = 0; zy < ny; zy += 4) {
         if (abort.requested()) {
             return false;
@@ -225,9 +223,9 @@ bool meter(Source source, Alpha alpha, const Settings& settings, Abort abort, do
             }
             const double mean = mass > 0 ? sum / mass : 0;
             if (std::isfinite(mean) && mean > 0) {
-                if (settings.strategy == Strategy::Centre && settings.centre > 0) {
+                if (centre > 0) {
                     const double u = centreCoordinate(zx, xEnd, nx, width);
-                    mass *= 1.0 - settings.centre * (u * u + v * v) * 0.5;
+                    mass *= std::exp(-4.0 * centre * (u * u + v * v));
                 }
                 zones.push_back({mean, mass});
             }

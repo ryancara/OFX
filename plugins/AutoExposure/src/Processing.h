@@ -11,11 +11,16 @@ enum class Average { Arithmetic, Geometric };
 enum class Strategy { Uniform, Centre, Trimmed };
 enum class Alpha { Opaque, Straight, Premultiplied };
 
+inline constexpr double defaultExclusion = 0.05;
+inline constexpr double maxExclusion = 0.45;
+
 struct Settings {
     ColourSpace colour = ColourSpace::DavinciIntermediate;
     Average average = Average::Arithmetic;
     Strategy strategy = Strategy::Uniform;
-    double centre = 0.5, shadows = 0.05, highlights = 0.05;
+    double centre = 0.5;
+    // Exclusions are fractions of eligible mass and are clamped when metering.
+    double shadows = defaultExclusion, highlights = defaultExclusion;
     double compensation = 0.0, strength = 1.0, maxAuto = 4.0;
 };
 

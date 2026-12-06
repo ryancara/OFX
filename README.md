@@ -12,7 +12,7 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-You can also configure `plugins/AutoExposure` directly. The build creates `build/AutoExposure.ofx.bundle`. GitHub Actions builds and tests on Linux and native Apple Silicon, then verifies and uploads a ZIP containing the ad hoc signed macOS bundle.
+You can also configure `plugins/AutoExposure` directly. The build creates `build/AutoExposure.ofx.bundle`. The provisional macOS deployment target is 15.0 for both configure entry points. GitHub Actions builds and tests on Linux and native Apple Silicon, verifies the Mach-O deployment target, and uploads a ZIP containing the ad hoc signed macOS bundle.
 
 ## Install and evaluate
 
@@ -27,7 +27,7 @@ OFX_AUTO_EXPOSURE_TRACE=1 \
   2> /tmp/auto-exposure-resolve.log
 ```
 
-Resolve and RawNode are owner validation targets. The automated integration test runs the compiled plugin through a simulated OFX host.
+The owner confirmed that the initial build loads, functions and feels responsive in Resolve. Repeat the photographic and downstream render checks on the corrected build. RawNode and other macOS runtime versions still need application testing. The automated integration test uses a simulated OFX host.
 
 - [Processing contract and provenance](plugins/AutoExposure/docs/Processing.md)
 - [Validation, outliers and performance](plugins/AutoExposure/docs/Validation.md)

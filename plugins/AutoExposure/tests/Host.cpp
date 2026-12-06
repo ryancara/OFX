@@ -42,7 +42,7 @@ struct OfxImageClipStruct {
     OfxRectD rod{};
     OfxRectD request{};
     OfxStatus fetchStatus = kOfxStatOK, rodStatus = kOfxStatOK;
-    int fetched = 0, released = 0;
+    int fetched = 0, released = 0, rodCalls = 0;
 };
 
 struct OfxImageEffectStruct {
@@ -126,7 +126,12 @@ const OfxImageEffectSuiteV1 images = [] {
         if (p) *p = &clip.descriptor;
         return kOfxStatOK;
     };
+    s.clipGetPropertySet = [](OfxImageClipHandle c, Props* p) {
+        *p = &c->descriptor;
+        return kOfxStatOK;
+    };
     s.clipGetRegionOfDefinition = [](OfxImageClipHandle c, OfxTime, OfxRectD* rod) {
+        ++c->rodCalls;
         *rod = c->rod;
         return c->rodStatus;
     };
@@ -241,9 +246,11 @@ struct Fixture {
     Buffer input, result;
     OfxPropertySetStruct args;
 
-    Fixture(OfxPlugin& p, const OfxImageEffectStruct& descriptor, int width = 8, int height = 4, bool reversed = false)
-        : plugin(p), input(source, -4, 6, width, height, !reversed),
-          result(output, -4, 6, width, height, reversed) {
+    Fixture(OfxPlugin& p, const OfxImageEffectStruct& descriptor, int width = 8, int height = 4,
+            bool reversed = false, int x = -4, int y = 6)
+        : plugin(p), input(source, x, y, width, height, !reversed),
+          result(output, x, y, width, height, reversed) {
+        source.descriptor.ints[kOfxImageClipPropConnected] = {1};
         instance.params = descriptor.params;
         for (auto& [name, control] : instance.params.controls) {
             control.value = control.choice ? control.props.ints.at(kOfxParamPropDefault)[0]
@@ -252,7 +259,7 @@ struct Fixture {
         args.doubles[kOfxPropTime] = {3};
         args.doubles[kOfxImageEffectPropRenderScale] = {0.5, 0.25};
         args.strings[kOfxImageEffectPropFieldToRender] = {kOfxImageFieldNone};
-        args.ints[kOfxImageEffectPropRenderWindow] = {-4, 6, -4 + width, 6 + height};
+        args.ints[kOfxImageEffectPropRenderWindow] = {x, y, x + width, y + height};
         CHECK(action(kOfxActionCreateInstance) == kOfxStatOK);
     }
 
@@ -279,6 +286,106 @@ struct Fixture {
         }
     }
 };
+
+void pixelRodGeometry(OfxPlugin& plugin, const OfxImageEffectStruct& descriptor) {
+    for (int width : {1920, 3840, 7}) {
+        const bool proxy = width == 7;
+        Fixture fixture(plugin, descriptor, width, 4, proxy, 0, -3);
+        fixture.control("inputColourSpace").value = 6;
+        fixture.fill(true);
+        const double par = proxy ? 1 : 1.33;
+        const double scale = proxy ? 0.5 : 1;
+        fixture.args.doubles[kOfxImageEffectPropRenderScale] = {scale, scale};
+        fixture.source.image.doubles[kOfxImagePropPixelAspectRatio] = {par};
+        // The proxy image is 7 x 4 from an odd 15 x 9 canonical extent. The host supplies the
+        // integer pixel rectangle, independent of the fractional canonical-to-pixel conversion.
+        fixture.source.rod = {0, -3 / scale, proxy ? 15 : width * par, proxy ? 3.0 : 1.0};
+        fixture.args.ints[kOfxImageEffectPropRenderWindow] = {1, -2, 4, 0};
+        CHECK(fixture.render() == kOfxStatOK);
+        CHECK(fixture.source.request.x2 == fixture.source.rod.x2);
+        near(fixture.result.at(3, -1)[0], 0.18, 1e-8);
+        CHECK(fixture.result.at(0, -1) == sentinel);
+        CHECK(fixture.result.at(4, -1) == sentinel);
+    }
+}
+
+void pixelRodMargins(OfxPlugin& plugin, const OfxImageEffectStruct& descriptor) {
+    for (bool reversed : {false, true}) {
+        Fixture fixture(plugin, descriptor, 12, 8, reversed, -7, -4);
+        fixture.control("inputColourSpace").value = 6;
+        fixture.source.rod = {-20, -8, 12, 8};
+        fixture.source.image.ints[kOfxImagePropRegionOfDefinition] = {-5, -2, 3, 2};
+        fixture.args.ints[kOfxImageEffectPropRenderWindow] = {-6, -3, 4, 3};
+        for (float margin : {0.0f, 24.0f}) {
+            for (int y = -4; y < 4; ++y) {
+                for (int x = -7; x < 5; ++x) {
+                    const bool inside = x >= -5 && x < 3 && y >= -2 && y < 2;
+                    const float shade = inside ? (x < -1 ? 0.0625f : 0.4375f) : margin;
+                    fixture.input.at(x, y) = {shade, shade, shade, -0.0f};
+                }
+            }
+            CHECK(fixture.render() == kOfxStatOK);
+            near(fixture.result.at(-5, -2)[0], 0.045, 2e-8);
+            near(fixture.result.at(2, 1)[0], 0.315, 2e-8);
+            CHECK(std::signbit(fixture.result.at(-5, 1)[3]));
+            CHECK(fixture.result.at(-6, 0) == Pixel{});
+            CHECK(fixture.result.at(3, 0) == Pixel{});
+            CHECK(fixture.result.at(-5, -3) == Pixel{});
+            CHECK(fixture.result.at(-5, 2) == Pixel{});
+            CHECK(fixture.result.at(-7, 0) == sentinel);
+            CHECK(fixture.result.at(4, 0) == sentinel);
+            CHECK(fixture.result.at(5, 0) == sentinel); // Padding.
+        }
+        fixture.source.image.ints[kOfxImagePropRegionOfDefinition] = {-8, -2, 3, 2};
+        CHECK(fixture.render() == kOfxStatFailed);
+    }
+}
+
+void missingSourceROI(OfxPlugin& plugin, const OfxImageEffectStruct& descriptor) {
+    Fixture fixture(plugin, descriptor);
+    constexpr char sourceROI[] = "OfxImageClipPropRoI_Source";
+    OfxPropertySetStruct roi;
+    roi.doubles[sourceROI] = {-12, 24, 0, 36}; // Host initialises the default.
+    const auto defaultROI = roi.doubles.at(sourceROI);
+    fixture.source.descriptor.ints[kOfxImageClipPropConnected] = {0};
+    fixture.source.rodStatus = kOfxStatErrBadHandle; // Must not ask a disconnected clip for its RoD.
+    CHECK(fixture.action(kOfxImageEffectActionGetRegionsOfInterest, &roi) == kOfxStatReplyDefault);
+    CHECK(fixture.source.rodCalls == 0);
+    CHECK(roi.doubles.at(sourceROI) == defaultROI);
+
+    fixture.source.descriptor.ints[kOfxImageClipPropConnected] = {1};
+    fixture.source.rodStatus = kOfxStatFailed;
+    fixture.source.fetchStatus = kOfxStatFailed;
+    CHECK(fixture.action(kOfxImageEffectActionGetRegionsOfInterest, &roi) == kOfxStatReplyDefault);
+    CHECK(roi.doubles.at(sourceROI) == defaultROI);
+    CHECK(fixture.render() == kOfxStatOK);
+    CHECK(fixture.result.at(-4, 6) == Pixel{});
+
+    fixture.source.rodStatus = kOfxStatErrMemory;
+    CHECK(fixture.action(kOfxImageEffectActionGetRegionsOfInterest, &roi) == kOfxStatErrMemory);
+    fixture.source.rodStatus = kOfxStatErrBadHandle;
+    CHECK(fixture.action(kOfxImageEffectActionGetRegionsOfInterest, &roi) == kOfxStatErrBadHandle);
+}
+
+void hostTrimRange(OfxPlugin& plugin, const OfxImageEffectStruct& descriptor) {
+    Fixture fixture(plugin, descriptor, 12, 4);
+    fixture.control("inputColourSpace").value = 6;
+    fixture.control("meteringStrategy").value = 2;
+    for (int y = 6; y < 10; ++y) {
+        for (int x = -4; x < 8; ++x) {
+            const float shade = x < 0 ? 0.03125f : x < 4 ? 0.125f : 0.5f;
+            fixture.input.at(x, y) = {shade, shade, shade, 1};
+        }
+    }
+    for (auto name : {"shadowExclusion", "highlightExclusion"}) fixture.control(name).value = 100;
+    CHECK(fixture.render() == kOfxStatOK);
+    near(fixture.result.at(1, 7)[0], 0.18, 1e-8);
+    for (auto name : {"shadowExclusion", "highlightExclusion"}) {
+        const auto& props = fixture.control(name).props;
+        CHECK(props.doubles.at(kOfxParamPropMax)[0] == 45);
+        CHECK(props.doubles.at(kOfxParamPropDisplayMax)[0] == 45);
+    }
+}
 
 void validate(OfxPlugin& plugin, const OfxImageEffectStruct& descriptor) {
     Fixture first(plugin, descriptor), second(plugin, descriptor, 8, 4, true);
@@ -335,9 +442,6 @@ void validate(OfxPlugin& plugin, const OfxImageEffectStruct& descriptor) {
     first.source.image.ints[kOfxImagePropBounds] = {-4, 6, 0, 10};
     CHECK(first.render() == kOfxStatFailed);
     CHECK(first.result.at(-3, 7) == sentinel);
-    // Even a falsely narrowed image RoD does not override the canonical request.
-    first.source.image.ints[kOfxImagePropRegionOfDefinition] = {-4, 6, 0, 10};
-    CHECK(first.render() == kOfxStatFailed);
     first.source.image.ints[kOfxImagePropBounds] = {-4, 6, 4, 10};
     first.source.image.ints[kOfxImagePropRegionOfDefinition] = {-4, 6, 4, 10};
 
@@ -348,7 +452,7 @@ void validate(OfxPlugin& plugin, const OfxImageEffectStruct& descriptor) {
     first.source.rodStatus = kOfxStatFailed;
     CHECK(first.render() == kOfxStatOK);
     first.source.fetchStatus = kOfxStatOK;
-    CHECK(first.render() == kOfxStatFailed);
+    CHECK(first.render() == kOfxStatOK); // A complete image can supply its own authoritative pixel RoD.
     first.source.rodStatus = kOfxStatOK;
     first.source.fetchStatus = kOfxStatErrMemory;
     CHECK(first.render() == kOfxStatErrMemory);
@@ -420,6 +524,10 @@ int main(int argc, char** argv) {
         CHECK(clip.descriptor.ints.at(kOfxImageEffectPropSupportsTiles)[0] == 0);
         CHECK(clip.descriptor.strings.at(kOfxImageEffectPropSupportedComponents)[0] == kOfxImageComponentRGBA);
     }
+    pixelRodGeometry(plugin, descriptor);
+    pixelRodMargins(plugin, descriptor);
+    missingSourceROI(plugin, descriptor);
+    hostTrimRange(plugin, descriptor);
     validate(plugin, descriptor);
     CHECK(plugin.mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr) == kOfxStatOK);
     CHECK(dlclose(library) == 0);

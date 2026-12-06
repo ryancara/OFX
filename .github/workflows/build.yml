@@ -34,6 +34,8 @@ jobs:
           cmake -S plugins/AutoExposure -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64
           cmake --build build --parallel
           ctest --test-dir build -V
+          cmake -S . -B build-root -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 -DBUILD_TESTING=OFF
+          cmake --build build-root --target AutoExposure --parallel
       - name: Sign, package and verify the ZIP
         run: |
           bundle=build/AutoExposure.ofx.bundle
@@ -47,6 +49,10 @@ jobs:
           test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$bundle/Contents/Info.plist")" = AutoExposure.ofx
           file "$binary"
           test "$(lipo -archs "$binary")" = arm64
+          for executable in "$binary" "build-root/AutoExposure.ofx.bundle/Contents/MacOS/AutoExposure.ofx"; do
+            vtool -show-build "$executable" | tee build-version.txt
+            test "$(awk '$1 == "minos" { print $2 }' build-version.txt)" = 15.0
+          done
           otool -L "$binary" | tee linked-libraries.txt
           awk 'NR>1 && $1 !~ /^\/usr\/lib\// && $1 !~ /^\/System\/Library\// { exit 1 }' linked-libraries.txt
           codesign --display --verbose=2 "$bundle"
