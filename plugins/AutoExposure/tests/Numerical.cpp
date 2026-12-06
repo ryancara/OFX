@@ -5,6 +5,7 @@
 #include <cstring>
 #include <iomanip>
 #include <limits>
+#include <numeric>
 #include <vector>
 
 namespace {
@@ -44,7 +45,10 @@ void colourTests() {
     }};
     for (std::size_t i = 0; i < yRows.size(); ++i) {
         const auto colour = static_cast<ColourSpace>(i);
-        CHECK(luminanceCoefficients(colour) == yRows[i]);
+        const auto y = luminanceCoefficients(colour);
+        // Equal scene-linear RGB at the native white point must preserve its Y.
+        near(std::accumulate(y.begin(), y.end(), 0.0), 1.0, 1e-8);
+        CHECK(y == yRows[i]);
         Frame input(7, 3), output(7, 3);
         Settings s;
         s.colour = colour;
@@ -265,8 +269,8 @@ void linearFloatBoundaries() {
     CHECK(output.at(3, 0)[1] == 0 && std::signbit(output.at(3, 0)[1]));
     CHECK(output.at(3, 0)[2] == 2 * tiny);
 
-    // The double gain is above 2, but its float32 representation is exactly 2.
-    // Rounding the gain first would hide overflow and scale the other channels.
+    // The product is slightly above FLT_MAX and rounds to FLT_MAX in float32.
+    // The strict range policy checks before rounding and retains the entire pixel.
     frame.at(0, 0)[2] = 0.75f;
     applyEV(std::log2(2.0 + std::ldexp(1.0, -25)));
     copied(0);
@@ -387,7 +391,7 @@ Frame preview(const Frame& source, ColourSpace colour, bool linearArea) {
     return resized;
 }
 
-Frame fixture(int scene, ColourSpace colour) {
+Frame fixture(std::size_t scene, ColourSpace colour) {
     Frame image(772, 516);
     for (int y = 0; y < image.h; ++y) {
         for (int x = 0; x < image.w; ++x) {
@@ -477,7 +481,8 @@ void samplingAndPreviewTests() {
     }
     for (auto* results : {&sampling, &areaPreview, &hostPreview}) {
         std::sort(results->begin(), results->end());
-        std::cout << "P95 " << (*results)[std::size_t(std::ceil(results->size() * 0.95)) - 1]
+        const auto rank = std::ceil(static_cast<double>(results->size()) * 0.95);
+        std::cout << "P95 " << (*results)[std::size_t(rank) - 1]
                   << " EV, maximum " << results->back() << " EV, n=" << results->size() << '\n';
     }
 }

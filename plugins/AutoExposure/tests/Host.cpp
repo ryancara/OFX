@@ -175,8 +175,8 @@ const OfxParameterSuiteV1 parameters = [] {
         *p = &control.props;
         return kOfxStatOK;
     };
-    s.paramGetHandle = [](OfxParamSetHandle s, const char* n, OfxParamHandle* p, Props* props) {
-        *p = &s->controls.at(n);
+    s.paramGetHandle = [](OfxParamSetHandle set, const char* n, OfxParamHandle* p, Props* props) {
+        *p = &set->controls.at(n);
         if (props) *props = &(*p)->props;
         return kOfxStatOK;
     };
@@ -286,6 +286,47 @@ struct Fixture {
         }
     }
 };
+
+void alphaRender(OfxPlugin& plugin, const OfxImageEffectStruct& descriptor) {
+    for (bool nonlinear : {false, true}) {
+        // The visible greys are 0.125 at full coverage and 0.5 at half coverage.
+        // Their weighted mean is 0.25, so the gain is 0.18 / 0.25 = 0.72.
+        // The nonlinear constants encode these greys and the hidden 0.75 using
+        // the published DaVinci Intermediate OETF, both before and after gain.
+        const auto input = nonlinear ? std::array{0.2993311984f, 0.4413291825f, 0.4836803674f}
+                                     : std::array{0.125f, 0.5f, 0.75f};
+        const auto expected = nonlinear ? std::array{0.2668979395, 0.4071995444, 0.4493511282}
+                                        : std::array{0.09, 0.36, 0.54};
+        for (bool premultiplied : {false, true}) {
+            Fixture fixture(plugin, descriptor, 4, 1, false, 0, 0);
+            fixture.control("inputColourSpace").value = nonlinear ? 0 : 6;
+            fixture.source.image.strings[kOfxImageEffectPropPreMultiplication] = {
+                premultiplied ? kOfxImagePreMultiplied : kOfxImageUnPreMultiplied
+            };
+            const float half = input[1] * (premultiplied ? 0.5f : 1.0f);
+            fixture.input.at(0, 0) = {input[0], input[0], input[0], 1.0f};
+            fixture.input.at(1, 0) = {half, half, half, 0.5f};
+            fixture.input.at(2, 0) = {input[2], input[2], input[2], -0.0f};
+            auto& invalidAlpha = fixture.input.at(3, 0);
+            invalidAlpha = fixture.input.at(2, 0);
+            constexpr std::uint32_t payload = 0x7fc12345;
+            std::memcpy(&invalidAlpha[3], &payload, sizeof(payload));
+
+            CHECK(fixture.render() == kOfxStatOK);
+            for (int x = 0; x < 4; ++x) {
+                const auto& from = fixture.input.at(x, 0);
+                const auto& to = fixture.result.at(x, 0);
+                CHECK(std::memcmp(&from[3], &to[3], sizeof(float)) == 0);
+                if (nonlinear && premultiplied && x >= 2) {
+                    CHECK(std::memcmp(from.data(), to.data(), sizeof(Pixel)) == 0);
+                } else {
+                    const double rgb = expected[std::min(x, 2)] * (premultiplied && x == 1 ? 0.5 : 1.0);
+                    for (int c = 0; c < 3; ++c) near(to[c], rgb, 1e-7);
+                }
+            }
+        }
+    }
+}
 
 void pixelRodGeometry(OfxPlugin& plugin, const OfxImageEffectStruct& descriptor) {
     for (int width : {1920, 3840, 7}) {
@@ -524,6 +565,7 @@ int main(int argc, char** argv) {
         CHECK(clip.descriptor.ints.at(kOfxImageEffectPropSupportsTiles)[0] == 0);
         CHECK(clip.descriptor.strings.at(kOfxImageEffectPropSupportedComponents)[0] == kOfxImageComponentRGBA);
     }
+    alphaRender(plugin, descriptor);
     pixelRodGeometry(plugin, descriptor);
     pixelRodMargins(plugin, descriptor);
     missingSourceROI(plugin, descriptor);
