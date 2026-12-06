@@ -41,7 +41,7 @@ struct OfxImageClipStruct {
     OfxPropertySetStruct descriptor, image;
     OfxRectD rod{};
     OfxRectD request{};
-    OfxStatus fetchStatus = kOfxStatOK;
+    OfxStatus fetchStatus = kOfxStatOK, rodStatus = kOfxStatOK;
     int fetched = 0, released = 0;
 };
 
@@ -128,7 +128,7 @@ const OfxImageEffectSuiteV1 images = [] {
     };
     s.clipGetRegionOfDefinition = [](OfxImageClipHandle c, OfxTime, OfxRectD* rod) {
         *rod = c->rod;
-        return kOfxStatOK;
+        return c->rodStatus;
     };
     s.clipGetImage = [](OfxImageClipHandle c, OfxTime, const OfxRectD* request, Props* p) {
         if (request) c->request = *request;
@@ -345,6 +345,11 @@ void validate(OfxPlugin& plugin, const OfxImageEffectStruct& descriptor) {
     CHECK(first.render() == kOfxStatOK);
     CHECK(first.result.at(-3, 7) == Pixel{});
     CHECK(first.result.at(-4, 7) == sentinel);
+    first.source.rodStatus = kOfxStatFailed;
+    CHECK(first.render() == kOfxStatOK);
+    first.source.fetchStatus = kOfxStatOK;
+    CHECK(first.render() == kOfxStatFailed);
+    first.source.rodStatus = kOfxStatOK;
     first.source.fetchStatus = kOfxStatErrMemory;
     CHECK(first.render() == kOfxStatErrMemory);
     first.source.fetchStatus = kOfxStatOK;

@@ -315,12 +315,18 @@ OfxStatus render(OfxImageEffectHandle handle, const Instance& instance, Props ar
         return kOfxStatFailed;
     }
 
-    const auto rod = sourceRod(instance, time);
-    const auto sourceStatus = effect->clipGetImage(instance.source, time, &rod, &input.handle);
+    OfxRectD rod{};
+    const auto rodStatus = effect->clipGetRegionOfDefinition(instance.source, time, &rod);
+    if (rodStatus != kOfxStatFailed) {
+        require(rodStatus);
+    }
+    const auto sourceStatus = effect->clipGetImage(instance.source, time,
+                                                  rodStatus == kOfxStatOK ? &rod : nullptr, &input.handle);
     ae::Source source{};
     ae::Alpha alpha = ae::Alpha::Opaque;
     if (sourceStatus != kOfxStatFailed) {
         require(sourceStatus);
+        require(rodStatus);
         const auto pixels = raster(input.handle);
         const double par = number(input.handle, kOfxImagePropPixelAspectRatio);
         const auto required = rasterRegion(rod, scale, par);

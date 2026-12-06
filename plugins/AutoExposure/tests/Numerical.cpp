@@ -66,6 +66,8 @@ void colourTests() {
     near(encode(di, -0.01), -0.1044426855, 1e-13);
     near(encode(di, 0.18), 0.3360432723848553, 1e-13);
     near(encode(di, 1), 0.5138374411162252, 1e-13);
+    near(encode(di, 10), 0.756599, 5e-7); // Published white-paper mapping.
+    near(encode(di, 100), 1.000000, 5e-7);
     near(encode(di, 0.00262408), 0.0274065962166840, 1e-13);
     near(encode(di, 0.00262410), 0.0274068047584259, 1e-13);
     near(decode(di, 0.02740667), 0.0026240870644790, 1e-13);
@@ -78,6 +80,13 @@ void colourTests() {
     near(decode(cct, 0.15525113), 0.0078124989039610, 1e-13);
     near(decode(cct, 0.15525115), 0.0078125008014515, 1e-13);
     near(decode(cct, encode(cct, 1e6)), 1e6, 1e-8);
+    for (auto colour : {di, cct}) {
+        Frame input(1, 1), output(1, 1);
+        input.at(0, 0) = grey(float(encode(colour, 1000)));
+        CHECK(input.at(0, 0)[0] > 1);
+        CHECK(apply(input.source(), output.dest(), output.bounds(), Alpha::Opaque, colour, 1));
+        near(decode(colour, output.at(0, 0)[0]), 2000, 0.004);
+    }
 }
 
 void estimatorTests() {
