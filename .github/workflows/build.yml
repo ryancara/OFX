@@ -1,0 +1,58 @@
+name: Build and validate
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Build and test
+        run: |
+          git rev-parse HEAD
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel
+          ctest --test-dir build -V
+
+  macos-arm64:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Build and test natively
+        run: |
+          git rev-parse HEAD
+          test "$(uname -m)" = arm64
+          cmake -S plugins/AutoExposure -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64
+          cmake --build build --parallel
+          ctest --test-dir build -V
+      - name: Sign, package and verify the ZIP
+        run: |
+          bundle=build/AutoExposure.ofx.bundle
+          codesign --force --sign - "$bundle"
+          ditto -c -k --keepParent "$bundle" AutoExposure-macOS-arm64.zip
+          ditto -x -k AutoExposure-macOS-arm64.zip verified
+          bundle=verified/AutoExposure.ofx.bundle
+          binary="$bundle/Contents/MacOS/AutoExposure.ofx"
+          test -f "$bundle/Contents/Resources/OpenFX-LICENSE.md"
+          plutil -lint "$bundle/Contents/Info.plist"
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$bundle/Contents/Info.plist")" = AutoExposure.ofx
+          file "$binary"
+          test "$(lipo -archs "$binary")" = arm64
+          otool -L "$binary" | tee linked-libraries.txt
+          awk 'NR>1 && $1 !~ /^\/usr\/lib\// && $1 !~ /^\/System\/Library\// { exit 1 }' linked-libraries.txt
+          codesign --display --verbose=2 "$bundle"
+          codesign --verify --strict --verbose=2 "$bundle"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: AutoExposure-macOS-arm64
+          path: AutoExposure-macOS-arm64.zip
+          if-no-files-found: error
